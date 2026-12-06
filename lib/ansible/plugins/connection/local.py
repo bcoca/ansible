@@ -160,8 +160,6 @@ class Connection(ConnectionBase):
         start_seconds = time.monotonic()
         become_stdout = bytearray()
         become_stderr = bytearray()
-        last_stdout_prompt_offset = 0
-        last_stderr_prompt_offset = 0
 
         # map the buffers to their associated stream for the selector reads
         become_capture = {
@@ -169,8 +167,29 @@ class Connection(ConnectionBase):
             p.stderr: become_stderr,
         }
 
-        expect_password_prompt = self.become.expect_prompt()
+        # The prompt handler drives the become state machine: it examines each stream's
+        # output as it arrives for prompts, success and error messages, sends the password
+        # when a prompt requires it and reports failures. Its examined output is discarded:
+        # the raw chunks are accumulated above so the become preamble can be preserved for
+        # diagnostics or stripped as a whole afterwards.
         sent_password = False
+
+        def send_data(data: bytes) -> None:
+            nonlocal sent_password
+
+            if pty_primary is None:
+                p.stdin.write(data)
+                p.stdin.flush()
+            else:
+                os.write(pty_primary, data)
+
+            sent_password = True
+
+        prompt_handler = self._create_prompt_handler(send_data=send_data)
+        prompt_handler.begin()
+        remainders = {p.stdout: b'', p.stderr: b''}
+
+        expect_password_prompt = self.become.expect_prompt()
 
         def become_error_msg(reason: str) -> str:
             error_message = f'{reason} waiting for become success'
@@ -195,29 +214,25 @@ class Connection(ConnectionBase):
             selector.register(p.stdout, selectors.EVENT_READ, 'stdout')
             selector.register(p.stderr, selectors.EVENT_READ, 'stderr')
 
-            while not self.become.check_success(become_stdout):
+            while prompt_handler.negotiating:
                 if not selector.get_map():  # we only reach end of stream after all descriptors are EOF
                     raise AnsibleError(become_error_msg('Premature end of stream'))
 
-                if expect_password_prompt and (
-                    self.become.check_password_prompt(bytes(become_stdout[last_stdout_prompt_offset:])) or
-                    self.become.check_password_prompt(bytes(become_stderr[last_stderr_prompt_offset:]))
-                ):
-                    if sent_password:
-                        raise AnsibleError(become_error_msg('Duplicate become password prompt encountered'))
+                # A become password prompt was seen, the connection provides the
+                # password to answer it with; advance the state machine to detect the
+                # success or failure of the escalation.
 
-                    last_stdout_prompt_offset = len(become_stdout)
-                    last_stderr_prompt_offset = len(become_stderr)
+                try:
+                    if prompt_handler.flags['prompt']:
+                        prompt_handler.send_password(self.become.get_option('become_pass'))
 
-                    password_to_send = to_bytes(self.become.get_option('become_pass') or '') + b'\n'
+                    prompt_handler.advance()
+                except AnsibleError as ex:
+                    raise AnsibleError(become_error_msg(str(ex))) from ex
 
-                    if pty_primary is None:
-                        p.stdin.write(password_to_send)
-                        p.stdin.flush()
-                    else:
-                        os.write(pty_primary, password_to_send)
-
-                    sent_password = True
+                if not prompt_handler.negotiating:
+                    # the escalation completed while processing the flags, do not wait for more output
+                    break
 
                 remaining_timeout_seconds = self._become_success_timeout - (time.monotonic() - start_seconds)
                 events = selector.select(remaining_timeout_seconds) if remaining_timeout_seconds > 0 else []
@@ -232,6 +247,9 @@ class Connection(ConnectionBase):
 
                     if chunk := obj.read():
                         become_capture[obj] += chunk
+                        # Check output for become prompts or errors, discard output as we have raw above
+                        b_examined, remainders[obj] = prompt_handler.examine_output(remainders[obj] + chunk)
+                        display.debug(u"examined output (stream=%s):\n>>>%s<<<\n" % (key.data, to_text(b_examined)))
                     else:
                         selector.unregister(obj)  # EOF on this obj, stop polling it
 

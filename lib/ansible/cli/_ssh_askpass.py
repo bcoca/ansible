@@ -37,14 +37,16 @@ def handle_prompt(prompt: str) -> bool:
     # Unlinking is the responsibility of the process which created it.
     shm = SharedMemory(name=os.environ['_ANSIBLE_SSH_ASKPASS_SHM'], track=False)
 
-    cfg = json.loads(shm.buf.tobytes().rstrip(b'\x00'))
+    # the prompt specs serialized by the connection plugin, e.g. the login password prompt
+    specs = json.loads(shm.buf.tobytes().rstrip(b'\x00'))
 
-    if cfg['prompt'] not in prompt:
-        return False
+    for spec in specs:
+        if spec.get('prompt') and spec['prompt'] in prompt:
+            # Report the response provided by the SharedMemory instance.
+            # The contents are left untouched after consumption to allow subsequent attempts to succeed.
+            # This can occur when multiple password prompting methods are enabled, such as password and keyboard-interactive, which is the default on macOS.
+            sys.stdout.write(spec['response'])
+            sys.stdout.flush()
+            return True
 
-    # Report the password provided by the SharedMemory instance.
-    # The contents are left untouched after consumption to allow subsequent attempts to succeed.
-    # This can occur when multiple password prompting methods are enabled, such as password and keyboard-interactive, which is the default on macOS.
-    sys.stdout.write(cfg['password'])
-    sys.stdout.flush()
-    return True
+    return False

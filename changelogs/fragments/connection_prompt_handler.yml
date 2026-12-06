@@ -1,0 +1,4 @@
+minor_changes:
+  - Added PromptHandler(PromptState and PromptSpec) for password prompts
+  - ssh connection plugin - refactored to use the new PromptHandler
+  - local connection plugin - refactored to use the new PromptHandler

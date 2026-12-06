@@ -449,6 +449,7 @@ from ansible.errors import (
 )
 from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
 from ansible.plugins.connection import ConnectionBase, BUFSIZE
+from ansible.utils.prompts import PromptSpec, PromptState
 from ansible.utils.display import Display
 from ansible.utils.path import unfrackpath, makedirs_safe
 from ansible._internal._ssh import _ssh_agent
@@ -973,57 +974,6 @@ class Connection(ConnectionBase):
         except OSError:
             pass
 
-    # This is separate from _run() because we need to do the same thing for stdout
-    # and stderr.
-    def _examine_output(self, source: str, state: str, b_chunk: bytes, sudoable: bool) -> tuple[bytes, bytes]:
-        """
-        Takes a string, extracts complete lines from it, tests to see if they
-        are a prompt, error message, etc., and sets appropriate flags in self.
-        Prompt and success lines are removed.
-
-        Returns the processed (i.e. possibly-edited) output and the unprocessed
-        remainder (to be processed with the next chunk) as strings.
-        """
-
-        output = []
-        for b_line in b_chunk.splitlines(True):
-            display_line = to_text(b_line).rstrip('\r\n')
-            suppress_output = False
-
-            # display.debug("Examining line (source=%s, state=%s): '%s'" % (source, state, display_line))
-            if SSH_DEBUG.match(display_line):
-                # skip lines from ssh debug output to avoid false matches
-                pass
-            elif self.become.expect_prompt() and self.become.check_password_prompt(b_line):
-                display.debug(u"become_prompt: (source=%s, state=%s): '%s'" % (source, state, display_line))
-                self._flags['become_prompt'] = True
-                suppress_output = True
-            elif self.become.success and self.become.check_success(b_line):
-                display.debug(u"become_success: (source=%s, state=%s): '%s'" % (source, state, display_line))
-                self._flags['become_success'] = True
-                suppress_output = True
-            elif sudoable and self.become.check_incorrect_password(b_line):
-                display.debug(u"become_error: (source=%s, state=%s): '%s'" % (source, state, display_line))
-                self._flags['become_error'] = True
-            elif sudoable and self.become.check_missing_password(b_line):
-                display.debug(u"become_nopasswd_error: (source=%s, state=%s): '%s'" % (source, state, display_line))
-                self._flags['become_nopasswd_error'] = True
-
-            if not suppress_output:
-                output.append(b_line)
-
-        # The chunk we read was most likely a series of complete lines, but just
-        # in case the last line was incomplete (and not a prompt, which we would
-        # have removed from the output), we retain it to be processed with the
-        # next chunk.
-
-        remainder = b''
-        if output and not output[-1].endswith(b'\n'):
-            remainder = output[-1]
-            output = output[:-1]
-
-        return b''.join(output), remainder
-
     def _init_shm(self) -> dict[str, t.Any]:
         popen_kwargs: dict[str, t.Any] = {}
 
@@ -1046,11 +996,12 @@ class Connection(ConnectionBase):
         elif not sshpass_prompt:
             sshpass_prompt = SSH_ASKPASS_DEFAULT_PROMPT
 
-        data = json.dumps({
-            'password': conn_password,
-            'prompt': sshpass_prompt,
-        }).encode('utf-8')
-        shm.buf[:len(data)] = bytearray(data)
+        # the login prompt (or PIN) to answer, as a spec the helper can match
+        login_spec = PromptSpec(name='pkcs11 pin' if pkcs11_provider else 'login', prompt=sshpass_prompt)
+
+        # the payload for the askpass helper: the spec's matching data plus the response to answer it with
+        secret = json.dumps([{'name': login_spec.name, 'prompt': login_spec.prompt, 'response': conn_password}]).encode('utf-8')
+        shm.buf[:len(secret)] = bytearray(secret)
         shm.close()
 
         env = os.environ.copy()
@@ -1160,41 +1111,27 @@ class Connection(ConnectionBase):
         # exits. Depending on the circumstances, we may also need to write an
         # escalation password and/or pipelined input to the process.
 
-        states = [
-            'awaiting_prompt', 'awaiting_escalation', 'ready_to_send', 'awaiting_exit'
-        ]
+        def send_data(data: bytes) -> None:
+            stdin.write(data)
+            # On python3 stdin is a BufferedWriter, and we don't have a guarantee
+            # that the write will happen without a flush
+            stdin.flush()
+
+        prompt_handler = self._create_prompt_handler(skip_pattern=SSH_DEBUG, send_data=send_data)
 
         # Are we requesting privilege escalation? Right now, we may be invoked
         # to execute sftp/scp with sudoable=True, but we can request escalation
         # only when using ssh. Otherwise, we can send initial data straight away.
-
-        state = states.index('ready_to_send')
-        if is_ssh and sudoable:
-            prompt = getattr(self.become, 'prompt', None)
-            if prompt:
-                # We're requesting escalation with a password, so we have to
-                # wait for a password prompt.
-                state = states.index('awaiting_prompt')
-                display.debug(u'Initial state: %s: %s' % (states[state], to_text(prompt)))
-            elif self.become and self.become.success:
-                # We're requesting escalation without a password, so we have to
-                # detect success/failure before sending any initial data.
-                state = states.index('awaiting_escalation')
-                display.debug(u'Initial state: %s: %s' % (states[state], to_text(self.become.success)))
+        prompt_handler.begin(negotiate=is_ssh and sudoable)
 
         # We store accumulated stdout and stderr output from the process here,
         # but strip any privilege escalation prompt/confirmation lines first.
         # Output is accumulated into tmp_*, complete lines are extracted into
-        # an array, then checked and removed or copied to stdout or stderr. We
-        # set any flags based on examining the output in self._flags.
+        # an array, then checked and removed or copied to stdout or stderr. The
+        # prompt handler tracks the escalation state and its findings in flags.
 
         b_stdout = b_stderr = b''
         b_tmp_stdout = b_tmp_stderr = b''
-
-        self._flags = dict(
-            become_prompt=False, become_success=False,
-            become_error=False, become_nopasswd_error=False
-        )
 
         # select timeout should be longer than the connect timeout, otherwise
         # they will race each other when we can't connect, and the connect
@@ -1211,9 +1148,9 @@ class Connection(ConnectionBase):
 
         # If we can send initial data without waiting for anything, we do so
         # before we start polling
-        if states[state] == 'ready_to_send' and in_data:
+        if prompt_handler.state == PromptState.READY_TO_SEND and in_data:
             self._send_initial_data(stdin, in_data, p)
-            state += 1
+            prompt_handler.await_exit()
 
         try:
             while True:
@@ -1224,7 +1161,7 @@ class Connection(ConnectionBase):
 
                 if not events:
                     # We timed out
-                    if state <= states.index('awaiting_escalation'):
+                    if prompt_handler.negotiating:
                         # If the process has already exited, then it's not really a
                         # timeout; we'll let the normal error handling deal with it.
                         if poll is not None:
@@ -1254,27 +1191,27 @@ class Connection(ConnectionBase):
                         b_tmp_stdout += b_chunk
                         # Known limitation: under ANSIBLE_DEBUG the raw chunks are shown before any secrets in module output
                         # have been registered with the secret masker, so they may be shown in plaintext.
-                        display.debug(u"stdout chunk (state=%s):\n>>>%s<<<\n" % (state, to_text(b_chunk)))
+                        display.debug(u"stdout chunk (state=%s):\n>>>%s<<<\n" % (prompt_handler.state, to_text(b_chunk)))
                     elif key.fileobj == p.stderr:
                         b_chunk = p.stderr.read()
                         if b_chunk == b'':
                             # stderr has been closed, stop watching it
                             selector.unregister(p.stderr)
                         b_tmp_stderr += b_chunk
-                        display.debug("stderr chunk (state=%s):\n>>>%s<<<\n" % (state, to_text(b_chunk)))
+                        display.debug("stderr chunk (state=%s):\n>>>%s<<<\n" % (prompt_handler.state, to_text(b_chunk)))
 
                 # We examine the output line-by-line until we have negotiated any
                 # privilege escalation prompt and subsequent success/error message.
                 # Afterwards, we can accumulate output without looking at it.
 
-                if state < states.index('ready_to_send'):
+                if prompt_handler.negotiating:
                     if b_tmp_stdout:
-                        b_output, b_unprocessed = self._examine_output('stdout', states[state], b_tmp_stdout, sudoable)
+                        b_output, b_unprocessed = prompt_handler.examine_output(b_tmp_stdout)
                         b_stdout += b_output
                         b_tmp_stdout = b_unprocessed
 
                     if b_tmp_stderr:
-                        b_output, b_unprocessed = self._examine_output('stderr', states[state], b_tmp_stderr, sudoable)
+                        b_output, b_unprocessed = prompt_handler.examine_output(b_tmp_stderr)
                         b_stderr += b_output
                         b_tmp_stderr = b_unprocessed
                 else:
@@ -1282,57 +1219,27 @@ class Connection(ConnectionBase):
                     b_stderr += b_tmp_stderr
                     b_tmp_stdout = b_tmp_stderr = b''
 
-                # If we see a privilege escalation prompt, we send the password.
-                # (If we're expecting a prompt but the escalation succeeds, we
-                # didn't need the password and can carry on regardless.)
+                # A privilege escalation prompt was seen, the connection provides the
+                # password to answer it with. Advance the state machine to detect the
+                # success or failure of the escalation.
 
-                if states[state] == 'awaiting_prompt':
-                    if self._flags['become_prompt']:
-                        display.debug(u'Sending become_password in response to prompt')
-                        become_pass = self.become.get_option('become_pass', playcontext=self._play_context)
-                        stdin.write(to_bytes(become_pass, errors='surrogate_or_strict') + b'\n')
-                        # On python3 stdin is a BufferedWriter, and we don't have a guarantee
-                        # that the write will happen without a flush
-                        stdin.flush()
-                        self._flags['become_prompt'] = False
-                        state += 1
-                    elif self._flags['become_success']:
-                        state += 1
+                try:
+                    if prompt_handler.flags['prompt']:
+                        prompt_handler.send_password(self.become.get_option('become_pass', playcontext=self._play_context))
 
-                # We've requested escalation (with or without a password), now we
-                # wait for an error message or a successful escalation.
-
-                if states[state] == 'awaiting_escalation':
-                    if self._flags['become_success']:
-                        display.vvv(u'Escalation succeeded', host=self.host)
-                        self._flags['become_success'] = False
-                        state += 1
-                    elif self._flags['become_error']:
-                        display.vvv(u'Escalation failed', host=self.host)
-                        self._terminate_process(p)
-                        self._flags['become_error'] = False
-                        raise AnsibleError('Incorrect %s password' % self.become.name)
-                    elif self._flags['become_nopasswd_error']:
-                        display.vvv(u'Escalation requires password', host=self.host)
-                        self._terminate_process(p)
-                        self._flags['become_nopasswd_error'] = False
-                        raise AnsibleError('Missing %s password' % self.become.name)
-                    elif self._flags['become_prompt']:
-                        # This shouldn't happen, because we should see the "Sorry,
-                        # try again" message first.
-                        display.vvv(u'Escalation prompt repeated', host=self.host)
-                        self._terminate_process(p)
-                        self._flags['become_prompt'] = False
-                        raise AnsibleError('Incorrect %s password' % self.become.name)
+                    prompt_handler.advance()
+                except AnsibleError:
+                    self._terminate_process(p)
+                    raise
 
                 # Once we're sure that the privilege escalation prompt, if any, has
                 # been dealt with, we can send any initial data and start waiting
                 # for output.
 
-                if states[state] == 'ready_to_send':
+                if prompt_handler.state == PromptState.READY_TO_SEND:
                     if in_data:
                         self._send_initial_data(stdin, in_data, p)
-                    state += 1
+                    prompt_handler.await_exit()
 
                 # Now we're awaiting_exit: has the child process exited? If it has,
                 # and we've read all available output from it, we're done.

@@ -4,9 +4,9 @@
 # (c) 2017 Ansible Project
 from __future__ import annotations
 
-import collections.abc as c
 import fcntl
 import os
+import re
 import shlex
 import typing as t
 
@@ -14,22 +14,27 @@ from abc import abstractmethod
 from functools import wraps
 
 from ansible import constants as C
-from ansible.errors import AnsibleValueOmittedError
+from ansible.errors import AnsibleError, AnsibleValueOmittedError
 from ansible.module_utils.common.text.converters import to_text
 from ansible.playbook.play_context import PlayContext
 from ansible.plugins import AnsiblePlugin
-from ansible.plugins.become import BecomeBase
-from ansible.plugins.shell import ShellBase
 from ansible.utils.display import Display
+from ansible.utils.prompts import PromptSpec, PromptHandler
 from ansible.plugins.loader import connection_loader, get_shell_plugin
 from ansible.utils.path import unfrackpath
+
+if t.TYPE_CHECKING:
+    import collections.abc as c
+    from ansible.plugins.become import BecomeBase
+    from ansible.plugins.shell import ShellBase
+
 
 display = Display()
 
 
 __all__ = ['ConnectionBase', 'ensure_connect']
 
-BUFSIZE = 65536
+BUFSIZE = 65536  # For connection plugins to use a std buffer size
 
 
 class ConnectionKwargs(t.TypedDict):
@@ -46,6 +51,7 @@ def ensure_connect[T, **P](
         if not self._connected:
             self._connect()
         return func(self, *args, **kwargs)
+
     return wrapped
 
 
@@ -108,6 +114,31 @@ class ConnectionBase(AnsiblePlugin):
 
     def set_become_plugin(self, plugin: BecomeBase) -> None:
         self.become = plugin
+
+    def _create_prompt_handler(self, skip_pattern: re.Pattern[str] | None = None,
+                               send_data: c.Callable[[bytes], None] | None = None,
+                               specs: c.Sequence[PromptSpec] = ()) -> PromptHandler:
+        """
+        Create a `PromptHandler` negotiating the given prompt specs followed by the become
+        escalation of the connection's become plugin, when one is configured.
+        """
+        if self.become:
+            become = self.become
+            specs = tuple(specs) + (PromptSpec(
+                name=become.name or 'become',
+                # a prompt is only negotiated when there is a password to answer it with
+                prompt=become.prompt if become.expect_prompt() else None,
+                success=become.success or None,
+                fail=tuple(become.fail),
+                missing=tuple(become.missing),
+                # the plugin's own matching, preserving any specialized semantics
+                check_prompt=become.check_password_prompt,
+                check_success=become.check_success,
+                check_fail=become.check_incorrect_password,
+                check_missing=become.check_missing_password,
+            ),)
+
+        return PromptHandler(specs=specs, skip_pattern=skip_pattern, send_data=send_data)
 
     @property
     def connected(self) -> bool:
@@ -367,7 +398,7 @@ class NetworkConnectionBase(ConnectionBase):
                     method = getattr(plugin, name, None)
                     if method is not None:
                         return method
-            raise AttributeError("'%s' object has no attribute '%s'" % (self.__class__.__name__, name))
+            raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
     def exec_command(self, cmd: str, in_data: bytes | None = None, sudoable: bool = True) -> tuple[int, bytes, bytes]:
         return self._local.exec_command(cmd, in_data, sudoable)
