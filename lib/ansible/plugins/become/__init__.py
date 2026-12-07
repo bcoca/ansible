@@ -15,6 +15,7 @@ from ansible.errors import AnsibleError
 from ansible.module_utils.common.text.converters import to_bytes
 from ansible.plugins import AnsiblePlugin
 from ansible.utils import display as _display
+from ansible.utils.prompts import PromptSpec
 
 
 def _gen_id(length=32):
@@ -63,6 +64,32 @@ class BecomeBase(AnsiblePlugin):
         a prompt. Both a prompt and a password are required.
         """
         return bool(self.prompt and self.get_option('become_pass'))
+
+    def get_prompt_spec(self) -> PromptSpec | None:
+        """
+        The password prompt negotiation for this plugin, for access and use by connection
+        plugins when creating a prompt handler, or ``None`` when there is nothing to
+        negotiate.
+
+        The spec carries the plugin's own matching; the connection plugin provides the
+        password to answer the prompt with when it is seen.
+        """
+        if not self.prompt and not self.success:
+            return None
+
+        return PromptSpec(
+            name=self.name or 'become',
+            # a prompt is only negotiated when there is a password to answer it with
+            prompt=self.prompt if self.expect_prompt() else None,
+            success=self.success or None,
+            fail=tuple(self.fail),
+            missing=tuple(self.missing),
+            # the plugin's own matching, preserving any specialized semantics
+            check_prompt=self.check_password_prompt,
+            check_success=self.check_success,
+            check_fail=self.check_incorrect_password,
+            check_missing=self.check_missing_password,
+        )
 
     def _build_success_command(self, cmd, shell, noexe=False):
         if not all((cmd, shell, self.success)):

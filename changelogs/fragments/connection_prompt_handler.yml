@@ -1,4 +1,6 @@
 minor_changes:
   - Added PromptHandler(PromptState and PromptSpec) for password prompts
+  - become plugin base class - Added get_prompt_spec, providing the plugin's password
+    prompt negotiation for access and use by connection plugins.
   - ssh connection plugin - refactored to use the new PromptHandler
   - local connection plugin - refactored to use the new PromptHandler

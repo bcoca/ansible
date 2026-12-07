@@ -117,26 +117,22 @@ class ConnectionBase(AnsiblePlugin):
 
     def _create_prompt_handler(self, skip_pattern: re.Pattern[str] | None = None,
                                send_data: c.Callable[[bytes], None] | None = None,
-                               specs: c.Sequence[PromptSpec] = ()) -> PromptHandler:
+                               login_prompt: str | bytes | None = None) -> PromptHandler:
         """
-        Create a `PromptHandler` negotiating the given prompt specs followed by the become
-        escalation of the connection's become plugin, when one is configured.
+        Create a `PromptHandler` negotiating the connection's login password prompt, when
+        given, followed by the password prompt negotiation of the connection's become
+        plugin, when one is configured. The connection plugin provides the password to
+        answer a prompt with when it is seen.
+
+        :param login_prompt: the prompt at which the connection's login password is entered.
         """
-        if self.become:
-            become = self.become
-            specs = tuple(specs) + (PromptSpec(
-                name=become.name or 'become',
-                # a prompt is only negotiated when there is a password to answer it with
-                prompt=become.prompt if become.expect_prompt() else None,
-                success=become.success or None,
-                fail=tuple(become.fail),
-                missing=tuple(become.missing),
-                # the plugin's own matching, preserving any specialized semantics
-                check_prompt=become.check_password_prompt,
-                check_success=become.check_success,
-                check_fail=become.check_incorrect_password,
-                check_missing=become.check_missing_password,
-            ),)
+        specs: list[PromptSpec] = []
+
+        if login_prompt:
+            specs.append(PromptSpec(name='login', prompt=login_prompt))
+
+        if self.become and (become_spec := self.become.get_prompt_spec()) is not None:
+            specs.append(become_spec)
 
         return PromptHandler(specs=specs, skip_pattern=skip_pattern, send_data=send_data)
 
