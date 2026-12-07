@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import json
 from io import StringIO
+from multiprocessing.shared_memory import SharedMemory
 from selectors import SelectorKey, EVENT_READ
 import pytest
 
@@ -56,6 +58,64 @@ class TestConnectionBaseClass(unittest.TestCase):
         conn.close()
         self.assertFalse(conn._connected)
 
+    def test_plugins_connection_ssh_init_shm(self):
+        pc = PlayContext()
+        conn = connection_loader.get('ssh', pc)
+        conn.set_options(direct={'password_mechanism': 'ssh_askpass', 'password': 'sekret'})
+
+        popen_kwargs = conn._init_shm()
+
+        shm = SharedMemory(name=conn.shm.name, track=False)
+        try:
+            # the payload carries the login spec's matching data and the response to answer it with
+            payload = json.loads(shm.buf.tobytes().rstrip(b'\x00'))
+        finally:
+            shm.close()
+            conn.shm.unlink()
+
+        self.assertEqual(payload, [{'name': 'login', 'prompt': ssh.SSH_ASKPASS_DEFAULT_PROMPT, 'response': 'sekret'}])
+
+        env = popen_kwargs['env']
+        self.assertEqual(env['_ANSIBLE_SSH_ASKPASS_SHM'], str(conn.shm.name))
+        self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'force')
+        self.assertTrue(env['DISPLAY'])
+        self.assertTrue(popen_kwargs['start_new_session'])
+
+    def test_plugins_connection_ssh_init_shm_pkcs11_pin(self):
+        pc = PlayContext()
+        conn = connection_loader.get('ssh', pc)
+        conn.set_options(direct={
+            'password_mechanism': 'ssh_askpass',
+            'password': '1234',
+            'pkcs11_provider': '/usr/lib/softhsm/libsofthsm2.so',
+        })
+
+        conn._init_shm()
+
+        shm = SharedMemory(name=conn.shm.name, track=False)
+        try:
+            payload = json.loads(shm.buf.tobytes().rstrip(b'\x00'))
+        finally:
+            shm.close()
+            conn.shm.unlink()
+
+        self.assertEqual(payload, [{'name': 'pkcs11 pin', 'prompt': ssh.PKCS11_DEFAULT_PROMPT, 'response': '1234'}])
+
+    def test_plugins_connection_ssh_init_shm_no_password(self):
+        pc = PlayContext()
+        conn = connection_loader.get('ssh', pc)
+
+        # the askpass helper is only set up when there is a password to answer with
+        self.assertEqual(conn._init_shm(), {})
+
+    def test_plugins_connection_ssh_init_shm_sshpass(self):
+        pc = PlayContext()
+        conn = connection_loader.get('ssh', pc)
+        conn.set_options(direct={'password_mechanism': 'sshpass', 'password': 'sekret'})
+
+        # the askpass helper is only set up for the ssh_askpass mechanism
+        self.assertEqual(conn._init_shm(), {})
+
     def test_plugins_connection_ssh_exec_command(self):
         pc = PlayContext()
         conn = connection_loader.get('ssh', pc)
@@ -80,135 +140,6 @@ class TestConnectionBaseClass(unittest.TestCase):
         self.assertEqual((res, stdout, stderr), (0, 'stdout', 'stderr'))
         self.assertNotIn('-tt', conn._build_command.call_args[0])
         conn._run.assert_called_with('ssh something something', 'this is some data', sudoable=True)
-
-    def test_plugins_connection_ssh__examine_output(self):
-        pc = PlayContext()
-        become_success_token = b'BECOME-SUCCESS-abcdefghijklmnopqrstuvxyz'
-
-        conn = connection_loader.get('ssh', pc)
-        conn.set_become_plugin(become_loader.get('sudo'))
-
-        conn.become.check_password_prompt = MagicMock()
-        conn.become.check_success = MagicMock()
-        conn.become.check_incorrect_password = MagicMock()
-        conn.become.check_missing_password = MagicMock()
-
-        def _check_password_prompt(line):
-            return b'foo' in line
-
-        def _check_become_success(line):
-            return become_success_token in line
-
-        def _check_incorrect_password(line):
-            return b'incorrect password' in line
-
-        def _check_missing_password(line):
-            return b'bad password' in line
-
-        # test examining output for prompt
-        conn._flags = dict(
-            become_prompt=False,
-            become_success=False,
-            become_error=False,
-            become_nopasswd_error=False,
-        )
-
-        pc.prompt = True
-
-        # override become plugin
-        conn.become.prompt = True
-        conn.become.check_password_prompt = MagicMock(side_effect=_check_password_prompt)
-        conn.become.check_success = MagicMock(side_effect=_check_become_success)
-        conn.become.check_incorrect_password = MagicMock(side_effect=_check_incorrect_password)
-        conn.become.check_missing_password = MagicMock(side_effect=_check_missing_password)
-
-        def get_option(option):
-            assert option == 'become_pass'
-            return 'password'
-
-        conn.become.get_option = get_option
-        output, unprocessed = conn._examine_output(u'source', u'state', b'line 1\nline 2\nfoo\nline 3\nthis should be the remainder', False)
-        self.assertEqual(output, b'line 1\nline 2\nline 3\n')
-        self.assertEqual(unprocessed, b'this should be the remainder')
-        self.assertTrue(conn._flags['become_prompt'])
-        self.assertFalse(conn._flags['become_success'])
-        self.assertFalse(conn._flags['become_error'])
-        self.assertFalse(conn._flags['become_nopasswd_error'])
-
-        # test examining output for become prompt
-        conn._flags = dict(
-            become_prompt=False,
-            become_success=False,
-            become_error=False,
-            become_nopasswd_error=False,
-        )
-
-        pc.prompt = False
-        conn.become.prompt = False
-        pc.success_key = str(become_success_token)
-        conn.become.success = str(become_success_token)
-        output, unprocessed = conn._examine_output(u'source', u'state', b'line 1\nline 2\n%s\nline 3\n' % become_success_token, False)
-        self.assertEqual(output, b'line 1\nline 2\nline 3\n')
-        self.assertEqual(unprocessed, b'')
-        self.assertFalse(conn._flags['become_prompt'])
-        self.assertTrue(conn._flags['become_success'])
-        self.assertFalse(conn._flags['become_error'])
-        self.assertFalse(conn._flags['become_nopasswd_error'])
-
-        # test we dont detect become success from ssh debug: lines
-        conn._flags = dict(
-            become_prompt=False,
-            become_success=False,
-            become_error=False,
-            become_nopasswd_error=False,
-        )
-
-        pc.prompt = False
-        conn.become.prompt = True
-        pc.success_key = str(become_success_token)
-        conn.become.success = str(become_success_token)
-        output, unprocessed = conn._examine_output(u'source', u'state', b'line 1\nline 2\ndebug1: %s\nline 3\n' % become_success_token, False)
-        self.assertEqual(output, b'line 1\nline 2\ndebug1: %s\nline 3\n' % become_success_token)
-        self.assertEqual(unprocessed, b'')
-        self.assertFalse(conn._flags['become_success'])
-
-        # test examining output for become failure
-        conn._flags = dict(
-            become_prompt=False,
-            become_success=False,
-            become_error=False,
-            become_nopasswd_error=False,
-        )
-
-        pc.prompt = False
-        conn.become.prompt = False
-        pc.success_key = None
-        output, unprocessed = conn._examine_output(u'source', u'state', b'line 1\nline 2\nincorrect password\n', True)
-        self.assertEqual(output, b'line 1\nline 2\nincorrect password\n')
-        self.assertEqual(unprocessed, b'')
-        self.assertFalse(conn._flags['become_prompt'])
-        self.assertFalse(conn._flags['become_success'])
-        self.assertTrue(conn._flags['become_error'])
-        self.assertFalse(conn._flags['become_nopasswd_error'])
-
-        # test examining output for missing password
-        conn._flags = dict(
-            become_prompt=False,
-            become_success=False,
-            become_error=False,
-            become_nopasswd_error=False,
-        )
-
-        pc.prompt = False
-        conn.become.prompt = False
-        pc.success_key = None
-        output, unprocessed = conn._examine_output(u'source', u'state', b'line 1\nbad password\n', True)
-        self.assertEqual(output, b'line 1\nbad password\n')
-        self.assertEqual(unprocessed, b'')
-        self.assertFalse(conn._flags['become_prompt'])
-        self.assertFalse(conn._flags['become_success'])
-        self.assertFalse(conn._flags['become_error'])
-        self.assertTrue(conn._flags['become_nopasswd_error'])
 
     @patch('time.sleep')
     @patch('os.path.exists')
@@ -333,8 +264,8 @@ def mock_run_env(request, mocker):
 
     conn = connection_loader.get('ssh', pc)
     conn.set_become_plugin(become_loader.get('sudo'))
+    conn.become.set_options(direct={'become_pass': 'password'})
     conn._send_initial_data = MagicMock()
-    conn._examine_output = MagicMock()
     conn._terminate_process = MagicMock()
     conn._load_name = 'ssh'
     conn.sshpass_pipe = [MagicMock(), MagicMock()]
@@ -393,19 +324,11 @@ class TestSSHConnectionRun(object):
         assert self.conn._send_initial_data.call_count == 1
         assert self.conn._send_initial_data.call_args[0][1] == b'this is input data'
 
-    def _password_with_prompt_examine_output(self, sourice, state, b_chunk, sudoable):
-        if state == 'awaiting_prompt':
-            self.conn._flags['become_prompt'] = True
-        else:
-            assert state == 'awaiting_escalation'
-            self.conn._flags['become_success'] = True
-        return (b'', b'')
-
     def test_password_with_prompt(self):
         # test with password prompting enabled
         self.pc.password = None
         self.conn.become.prompt = b'Password:'
-        self.conn._examine_output.side_effect = self._password_with_prompt_examine_output
+        self.conn.become.success = b'Success'
         self.mock_popen_res.stdout.read.side_effect = [b"Password:", b"Success", b""]
         self.mock_popen_res.stderr.read.side_effect = [b""]
         self.mock_selector.select.side_effect = [
@@ -433,7 +356,7 @@ class TestSSHConnectionRun(object):
         self.pc.become = True
         self.pc.success_key = 'BECOME-SUCCESS-abcdefg'
         self.conn.become._id = 'abcdefg'
-        self.conn._examine_output.side_effect = self._password_with_prompt_examine_output
+        self.conn.become.success = 'BECOME-SUCCESS-abcdefg'
         self.mock_popen_res.stdout.read.side_effect = [b"Password:", b"BECOME-SUCCESS-abcdefg", b"abc"]
         self.mock_popen_res.stderr.read.side_effect = [b"123"]
         self.mock_selector.select.side_effect = [
@@ -479,6 +402,53 @@ class TestSSHConnectionRun(object):
         assert self.mock_selector.register.called is True
         assert self.mock_selector.register.call_count == 2
         assert self.conn._send_initial_data.called is False
+
+    def test_password_repeated_prompt(self):
+        # a prompt repeated after the password was sent fails without sending it again
+        self.pc.password = None
+        self.conn.become.prompt = b'Password:'
+        self.conn.become.success = b'Success'
+        self.mock_popen_res.stdout.read.side_effect = [b"Password:", b"Password:"]
+        self.mock_popen_res.stderr.read.side_effect = [b""]
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ),
+             (SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            []]
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        with pytest.raises(AnsibleError) as exc:
+            self.conn._run([b"ssh"], b"this is input data")
+
+        assert 'Duplicate sudo prompt encountered' in str(exc.value)
+        # the password was sent exactly once, in response to the first prompt
+        self.mock_popen_res.stdin.write.assert_called_once_with(b'password\n')
+        self.conn._terminate_process.assert_called_once_with(self.mock_popen_res)
+
+    def test_password_prompt_split_across_reads(self):
+        # a prompt arriving in partial chunks is reassembled and answered
+        self.pc.password = None
+        self.conn.become.prompt = b'Password:'
+        self.conn.become.success = b'Success'
+        self.mock_popen_res.stdout.read.side_effect = [b"Pass", b"word:", b"Success", b""]
+        self.mock_popen_res.stderr.read.side_effect = [b""]
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ),
+             (SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            []]
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        return_code, b_stdout, b_stderr = self.conn._run([b"ssh"], b"this is input data")
+
+        assert return_code == 0
+        assert b_stdout == b''
+        assert b_stderr == b''
+        # the reassembled prompt was answered
+        self.mock_popen_res.stdin.write.assert_called_once_with(b'password\n')
+        assert self.conn._send_initial_data.called is True
 
 
 @pytest.mark.usefixtures('mock_run_env')

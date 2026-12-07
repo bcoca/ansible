@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import json
 from io import StringIO
+from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 
@@ -42,3 +45,62 @@ def test_regex_fallback(monkeypatch, prompt):
     monkeypatch.setattr('sys.stdout', stdout)
     assert handle_prompt(prompt)
     assert stdout.getvalue() == 'no'
+
+
+@contextlib.contextmanager
+def _shm_specs(monkeypatch, specs):
+    """Expose the given serialized prompt specs through the SharedMemory the connection plugin would set up."""
+    shm = SharedMemory(create=True, size=16384, track=False)
+    data = json.dumps(specs).encode('utf-8')
+    shm.buf[:len(data)] = bytearray(data)
+    monkeypatch.setenv('_ANSIBLE_SSH_ASKPASS_SHM', shm.name)
+
+    try:
+        yield
+    finally:
+        shm.unlink()
+
+
+def test_shm_matching_spec_answers(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr('sys.stdout', stdout)
+    with _shm_specs(monkeypatch, [
+        {'name': 'login', 'prompt': 'assword', 'response': 'sekret'},
+    ]):
+        assert handle_prompt("user@host's password: ")
+    assert stdout.getvalue() == 'sekret'
+
+
+def test_shm_first_matching_spec_wins(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr('sys.stdout', stdout)
+    with _shm_specs(monkeypatch, [
+        {'name': 'pkcs11', 'prompt': 'Enter PIN for', 'response': '1234'},
+        {'name': 'login', 'prompt': 'assword', 'response': 'sekret'},
+    ]):
+        assert handle_prompt('Enter PIN for token 1: ')
+        assert stdout.getvalue() == '1234'
+
+        assert handle_prompt("user@host's password: ")
+    assert stdout.getvalue() == '1234sekret'
+
+
+def test_shm_no_matching_spec(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr('sys.stdout', stdout)
+    with _shm_specs(monkeypatch, [
+        {'name': 'login', 'prompt': 'assword', 'response': 'sekret'},
+    ]):
+        assert not handle_prompt('please confirm (yes/no): ')
+    assert stdout.getvalue() == ''
+
+
+def test_shm_promptless_spec_skipped(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr('sys.stdout', stdout)
+    with _shm_specs(monkeypatch, [
+        {'name': 'marker', 'prompt': None, 'response': 'unused'},
+        {'name': 'login', 'prompt': 'assword', 'response': 'sekret'},
+    ]):
+        assert handle_prompt("user@host's password: ")
+    assert stdout.getvalue() == 'sekret'
