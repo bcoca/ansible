@@ -11,6 +11,15 @@ repo_dir="${temp_dir}/repo"
 pull_dir="${temp_dir}/pull"
 temp_log="${temp_dir}/pull.log"
 
+# playbook outside of the repository checkout, it must never be run
+outside_playbook="${temp_dir}/outside.yml"
+cat > "${outside_playbook}" <<'YAML'
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: msg="MAGICKEYWORD"
+YAML
+
 ansible-playbook setup.yml -i ../../inventory
 
 cleanup="$(pwd)/cleanup.yml"
@@ -18,6 +27,11 @@ cleanup="$(pwd)/cleanup.yml"
 trap 'ansible-playbook "${cleanup}" -i ../../inventory' EXIT
 
 cp -av "pull-integration-test" "${repo_dir}"
+
+# symlinks in the repository checkout, one stays inside of it, the other one escapes it
+ln -s local.yml "${repo_dir}/in_repo_link.yml"
+ln -s "${outside_playbook}" "${repo_dir}/outside_link.yml"
+
 cd "${repo_dir}"
 (
     git init
@@ -81,6 +95,32 @@ function pass_tests_multi {
 	fi
 }
 
+function no_magickeyword {
+	if grep MAGICKEYWORD "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Ran a playbook that should not have run."
+		exit 1
+	fi
+}
+
+function pass_tests_file_exist {
+	if ! grep 'File does not exist' "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Did not report a missing playbook."
+		exit 1
+	fi
+	no_magickeyword
+}
+
+function pass_tests_outside_repo {
+	if ! grep 'File is outside of the repository checkout' "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Did not refuse to run a playbook from outside of the repository checkout."
+		exit 1
+	fi
+	no_magickeyword
+}
+
 export ANSIBLE_INVENTORY
 export ANSIBLE_HOST_PATTERN_MISMATCH
 
@@ -138,6 +178,38 @@ echo 'test run on changes, yaml result format'
 change_repo
 ANSIBLE_CALLBACK_RESULT_FORMAT='yaml' ansible-pull -d "${pull_dir}" -U "${repo_dir}" --only-if-changed "$@" | tee "${temp_log}"
 pass_tests
+
+echo 'test playbook resolution stays inside of the repository checkout'
+ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" in_repo_link.yml | tee "${temp_log}"
+pass_tests
+
+if ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" nonexistent.yml > "${temp_log}" 2>&1; then
+	cat "${temp_log}"
+	echo "Ran a playbook that does not exist."
+	exit 1
+fi
+pass_tests_file_exist
+
+if ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" "${outside_playbook}" > "${temp_log}" 2>&1; then
+	cat "${temp_log}"
+	echo "Ran a playbook from outside of the repository checkout."
+	exit 1
+fi
+pass_tests_outside_repo
+
+if ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" ../outside.yml > "${temp_log}" 2>&1; then
+	cat "${temp_log}"
+	echo "Ran a playbook from outside of the repository checkout."
+	exit 1
+fi
+pass_tests_outside_repo
+
+if ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" outside_link.yml > "${temp_log}" 2>&1; then
+	cat "${temp_log}"
+	echo "Ran a symlink that escapes the repository checkout."
+	exit 1
+fi
+pass_tests_outside_repo
 
 if [ "${ORIG_CONFIG}" != "" ]; then
   export ANSIBLE_CONFIG="${ORIG_CONFIG}"
