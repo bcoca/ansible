@@ -346,7 +346,7 @@ class PullCLI(CLI):
         return rc
 
     @staticmethod
-    def resolve_playbook_path(repo_path, playbook):
+    def resolve_playbook_path(repo_path: str, playbook: str) -> tuple[str, int]:
         """
         Resolve absolute playbook path and ensure it is within the repository checkout.
         """
@@ -360,7 +360,7 @@ class PullCLI(CLI):
         elif not os.access(playbook_path, os.R_OK):
             rc = 2  # cannot read
         elif not is_subpath(playbook_path, repo_path):
-            rc = 4  # out of repo
+            rc = 3  # out of repo
 
         return playbook_path, rc
 
