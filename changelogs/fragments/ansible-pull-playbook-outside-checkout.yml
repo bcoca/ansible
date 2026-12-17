@@ -1,0 +1,2 @@
+security_fixes:
+  - ansible-pull - only execute playbooks that are part of the checked out repository, paths that escape the checkout are now an error.

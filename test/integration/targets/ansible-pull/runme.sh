@@ -81,6 +81,27 @@ function pass_tests_multi {
 	fi
 }
 
+function pass_tests_file_exist {
+	if ! grep 'File does not exist' "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Tried to run a nonexistent playbook"
+		exit 1
+	fi
+}
+
+function pass_tests_outside_repo {
+	if ! grep 'File is outside the repository checkout' "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Tried to run a playbook from outside the source repository"
+		exit 1
+	fi
+	if grep MAGICKEYWORD "${temp_log}"; then
+		cat "${temp_log}"
+		echo "Managed to run a playbook from outside the source repository"
+		exit 1
+	fi
+}
+
 export ANSIBLE_INVENTORY
 export ANSIBLE_HOST_PATTERN_MISMATCH
 
@@ -103,6 +124,33 @@ pass_tests
 ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" multi_play_1.yml multi_play_2.yml | tee "${temp_log}"
 
 pass_tests_multi
+
+# a playbook in a subdirectory of the checkout can still use adjacent plugins/modules
+ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" subdir/local.yml | tee "${temp_log}"
+pass_tests
+
+# playbooks are only allowed from within the repository checkout
+evil_playbook="${temp_dir}/evil.yml"
+cat > "${evil_playbook}" <<'EOF'
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: msg="MAGICKEYWORD"
+EOF
+
+# these runs are expected to fail, so ignore the failing command in the pipeline
+set +o pipefail
+
+ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" "${evil_playbook}" 2>&1 | tee "${temp_log}"
+pass_tests_outside_repo
+
+ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" ../evil.yml 2>&1 | tee "${temp_log}"
+pass_tests_outside_repo
+
+ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" "$@" nonexistent.yml 2>&1 | tee "${temp_log}"
+pass_tests_file_exist
+
+set -o pipefail
 
 ANSIBLE_CONFIG='' ansible-pull -d "${pull_dir}" -U "${repo_dir}" conn_secret.yml --connection-password-file "${repo_dir}/secret_connection_password" "$@"
 

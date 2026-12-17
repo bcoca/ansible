@@ -1,0 +1,14 @@
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: use a module that lives next to this playbook
+      pull_test_module:
+      register: result
+
+    - name: verify the adjacent module was used
+      assert:
+        that:
+          - result.msg == 'test module from the adjacent library directory'
+
+    - name: final task, has to be reached for the test to succeed
+      debug: msg="MAGICKEYWORD"

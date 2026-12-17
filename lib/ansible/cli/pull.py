@@ -27,6 +27,7 @@ from ansible.errors import AnsibleOptionsError
 from ansible.module_utils.common.text.converters import to_native, to_text
 from ansible.plugins.loader import module_loader
 from ansible.utils.display import Display
+from ansible.utils.path import is_subpath, unfrackpath
 
 
 display = Display()
@@ -55,11 +56,12 @@ class PullCLI(CLI):
     PLAYBOOK_ERRORS = {
         1: 'File does not exist',
         2: 'File is not readable',
+        3: 'File is outside the repository checkout',
     }
-    ARGUMENTS = {'playbook.yml': 'The name of one the YAML format files to run as an Ansible playbook. '
-                                 'This can be a relative path within the checkout. By default, Ansible will '
+    ARGUMENTS = {'playbook.yml': "The name of one the YAML format files to run as an Ansible playbook. "
+                                 "This must be a path within the checkout. By default, Ansible will "
                                  "look for a playbook based on the host's fully-qualified domain name, "
-                                 'on the host hostname and finally a playbook named *local.yml*.', }
+                                 "on the host hostname and finally a playbook named *local.yml*.", }
 
     SKIP_INVENTORY_DEFAULTS = True
 
@@ -344,12 +346,23 @@ class PullCLI(CLI):
         return rc
 
     @staticmethod
-    def try_playbook(path):
-        if not os.path.exists(path):
-            return 1
-        if not os.access(path, os.R_OK):
-            return 2
-        return 0
+    def resolve_playbook_path(repo_path, playbook):
+        """
+        Resolve absolute playbook path and ensure it is within the repository checkout.
+        """
+        # normalizing without following symlinks preserves the path the user
+        # asked for, resolving them here would also break playbook adjacency
+        playbook_path = unfrackpath(playbook, follow=False, basedir=unfrackpath(repo_path, follow=False))
+
+        rc = 0  # all ok!
+        if not os.path.exists(playbook_path):
+            rc = 1  # no pb
+        elif not os.access(playbook_path, os.R_OK):
+            rc = 2  # cannot read
+        elif not is_subpath(playbook_path, repo_path):
+            rc = 4  # out of repo
+
+        return playbook_path, rc
 
     @staticmethod
     def select_playbook(path):
@@ -357,13 +370,12 @@ class PullCLI(CLI):
         errors = []
         if context.CLIARGS['args'] and context.CLIARGS['args'][0] is not None:
             playbooks = []
-            for book in context.CLIARGS['args']:
-                book_path = os.path.join(path, book)
-                rc = PullCLI.try_playbook(book_path)
+            for pb in context.CLIARGS['args']:
+                playbook_path, rc = PullCLI.resolve_playbook_path(path, pb)
                 if rc != 0:
-                    errors.append("%s: %s" % (book_path, PullCLI.PLAYBOOK_ERRORS[rc]))
+                    errors.append(f"{playbook_path}: {PullCLI.PLAYBOOK_ERRORS[rc]}")
                     continue
-                playbooks.append(book_path)
+                playbooks.append(playbook_path)
             if 0 < len(errors):
                 display.warning("\n".join(errors))
             elif len(playbooks) == len(context.CLIARGS['args']):
@@ -375,12 +387,12 @@ class PullCLI(CLI):
             shorthostpb = os.path.join(path, fqdn.split('.')[0] + '.yml')
             localpb = os.path.join(path, PullCLI.DEFAULT_PLAYBOOK)
             for pb in [hostpb, shorthostpb, localpb]:
-                rc = PullCLI.try_playbook(pb)
+                pb_path, rc = PullCLI.resolve_playbook_path(path, pb)
                 if rc == 0:
-                    playbook = pb
+                    playbook = pb_path
                     break
                 else:
-                    errors.append("%s: %s" % (pb, PullCLI.PLAYBOOK_ERRORS[rc]))
+                    errors.append(f"{pb_path}: {PullCLI.PLAYBOOK_ERRORS[rc]}")
             if playbook is None:
                 display.warning("\n".join(errors))
             return playbook
